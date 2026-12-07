@@ -65,11 +65,49 @@ const asi = [...srcLines.keys()].filter((i) => {
 }).map((i) => i + 1)
 A.equal(asi.length, 0, `以 ( [ 开头的行会被 ASI 粘到上一句:第 ${asi.join(',')} 行`)
 
+// 1.3.1 样式收在自己的根里:插件视图和宿主、别的插件挂在同一个文档里。1.3.0 的根叫 .fc-root、规则全是全局的 .fc-btn 之类,
+// 随包日历(0.1.14)的 `.fc-root .fc-btn { height: 28px; border: 0; background: transparent }` 把翻面后的评分按钮压扁了,
+// 闪卡自己的 .fc-btn / .fc-kbd / .fc-root{display:flex…} 也反过来套在日历上。现在每条规则要么是根本身
+// (.forsion-flashcards / 浮层 .forsion-flashcards-layer),要么挂在 :where(.forsion-flashcards) 下(不加特异性);
+// 根之前不许有别的、根之后不许直接 + / ~ 跳到根外。内部类名照旧 fc-*(拓展的锚点 .fc-hdr / .fc-card / .fc-face 不动)。
+{
+  const STYLE_ROOTS = ['forsion-flashcards', 'forsion-flashcards-layer']
+  const styleOf = (code) => { const m = /const STYLE = `([\s\S]*?)\n`/.exec(code); return m ? m[1] : '' }
+  const splitTop = (list) => { const out = []; let d = 0, cur = ''; for (const ch of list) { if (ch === '(') d++; else if (ch === ')') d--; if (ch === ',' && d === 0) { out.push(cur); cur = '' } else cur += ch } return [...out, cur] }
+  const selectorsOf = (css) => [...css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]+)\{[^{}]*\}/g)].flatMap((m) => splitTop(m[1])).map((x) => x.trim().replace(/\s+/g, ' ')).filter(Boolean)
+  const scoped = (sel) => STYLE_ROOTS.some((root) => {
+    const m = new RegExp(`^(?::where\\(\\.${root}\\)|\\.${root}(?![\\w-]))`).exec(sel)
+    if (!m) return false
+    let i = m[0].length, d = 0
+    for (; i < sel.length; i++) { const ch = sel[i]; if (ch === '(') d++; else if (ch === ')') d--; else if (d === 0 && ' >+~'.includes(ch)) break }
+    const next = sel.slice(i).trimStart()[0]
+    return next !== '+' && next !== '~'
+  })
+  // 判定规则本身(变异):没挂根、挂错根、跳出根都要抓得到
+  A.ok(scoped(':where(.forsion-flashcards) .fc-rate .fc-btn') && scoped('.forsion-flashcards *') && scoped('.forsion-flashcards-layer'), '作用域判定:挂在根下的放行')
+  for (const bad of ['.fc-btn', '.fc-root .fc-btn', '.x .forsion-flashcards .fc-btn', '.forsion-flashcards + .x', ':where(.forsion-flashcards) ~ .x', '.forsion-flashcards-other .fc-btn']) A.ok(!scoped(bad), `作用域判定:${bad} 算没收住`)
+  const css = styleOf(src)
+  const sels = selectorsOf(css)
+  A.ok(sels.length > 60, `STYLE 扫得到规则(防止解析失效后空转):${sels.length}`)
+  const loose = sels.filter((x) => !scoped(x))
+  A.deepEqual(loose, [], `STYLE 每条规则都收在 .forsion-flashcards 里:${loose.join(' | ')}`)
+  A.deepEqual(selectorsOf(css + '\n.fc-btn{height:28px}').filter((x) => !scoped(x)), ['.fc-btn'], '变异:往 STYLE 里加一条全局规则会被抓出来')
+  A.ok(!/@keyframes/.test(css) && !/animation(?:-name)?\s*:/.test(css), 'STYLE 里没有动画(动画名全文档共用;要加就带 forsion-flashcards- 前缀并在这里放行)')
+  // 嵌套规则的外层声明落在外层选择器上,selectorsOf 只看得见最里层 —— STYLE 里不许嵌套(也没有 @media 之类的条件块)
+  const nested = (text) => { let depth = 0, max = 0; for (const ch of text.replace(/\/\*[\s\S]*?\*\//g, '')) { if (ch === '{') max = Math.max(max, ++depth); else if (ch === '}') depth-- } return max > 1 }
+  A.ok(nested('body{.forsion-flashcards .fc-btn{height:28px}background:red}') && !nested('.a{b:c}.d{e:f}'), '嵌套判定本身')
+  A.ok(!nested(css), 'STYLE 里没有嵌套规则 / 条件块')
+  const code = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')
+  A.ok(!/fc-root|fc-layer/.test(code), '源码里不再出现旧根名 fc-root / fc-layer(注释除外)')
+  A.equal((code.match(/root\.className = ROOT_CLASS/g) || []).length, 2, '两个视图(复习台 / 卡组编辑)的根都用 ROOT_CLASS')
+  A.ok(/_layer\.className = LAYER_CLASS/.test(code) && /const ROOT_CLASS = 'forsion-flashcards'/.test(code) && /const LAYER_CLASS = 'forsion-flashcards-layer'/.test(code), '根类名 / 浮层类名各只有一处来源')
+}
+
 // ── 交付物形状:manifest / 技能 / README / CHANGELOG / install.sh ──
 const man = JSON.parse(readFileSync(new URL('./manifest.json', import.meta.url), 'utf8'))
 A.equal(man.id, 'flashcards', 'manifest id 钉死 flashcards')
 A.equal(man.name, '记忆闪卡')
-A.equal(man.version, '1.3.0')
+A.equal(man.version, '1.3.1')
 A.equal(man.apiVersion, 1)
 A.equal(man.main, 'main.js')
 // 双语 manifest:中文是 canonical(任何宿主都显示得出),英文另开字段;旧宿主忽略新字段
@@ -624,7 +662,7 @@ V.delete('记忆闪卡/坏.deck.md')
   const reviewDef = reg.views.find((v) => v.id === 'review')
   const ftDef = reg.fileTypes.find((f) => f.id === 'deck')
   const idxPath = '记忆闪卡/.deck-index.json'
-  const rootOf = (host) => host.children.find((c) => c.className === 'fc-root')
+  const rootOf = (host) => host.children.find((c) => c.className === 'forsion-flashcards')
 
   // 场景 1:复习会话 —— 到期卡带巨大 s(手改/agent 写坏),翻面四档预览与评分不许崩
   const hugeState = { due: new Date(NOW - DAY).toISOString(), s: 1e9, d: 5, reps: 3, lapses: 0, state: 2, last: new Date(NOW - 2 * DAY).toISOString() }
@@ -634,7 +672,7 @@ V.delete('记忆闪卡/坏.deck.md')
   const disposeR1 = reviewDef.mount(host1)
   await sleep(30)
   const root1 = rootOf(host1)
-  A.ok(root1, '复习台挂载出 fc-root')
+  A.ok(root1, '复习台挂载出根 .forsion-flashcards')
   A.ok(host1.textContent.includes('豪组'), '会话相位显示到期卡')
   A.ok(root1.focusCalls >= 1, '挂载时聚焦一次(视图内键盘流)')
   fire(buttonByText(root1, '显示答案'), 'click') // 巨大 s 卡:翻面即渲染四档间隔预览 —— 无钳制时这里 RangeError
@@ -891,7 +929,7 @@ V.delete('记忆闪卡/坏.deck.md')
   A.equal(/[一-鿿]/.test(enHost.textContent), false, '切回英文同样即时生效')
 
   // ④ 引导页之外的两个高频面(复习会话 / 卡组编辑器)同样全英文 —— 真机门禁只量得到引导页
-  const enRoot = (h) => h.children.find((c) => c.className === 'fc-root')
+  const enRoot = (h) => h.children.find((c) => c.className === 'forsion-flashcards')
   const enDeckPath = '记忆闪卡/EN.deck.md'
   const enDue = { due: new Date(NOW - DAY).toISOString(), s: 2, d: 5, reps: 1, lapses: 0, state: 2, last: new Date(NOW - 2 * DAY).toISOString() }
   enVault.set(enDeckPath, T.serializeDeck({ name: 'Chapter 3', fsrs: { c1: enDue }, cards: [{ id: 'c1', q: 'enq', a: 'ena' }] }))
@@ -920,7 +958,7 @@ V.delete('记忆闪卡/坏.deck.md')
   //    剩下六个低频相位(idle / 今日完成 / AI 建卡进度面板 / AI 建卡错误面板 / 编辑器读不到 / 编辑器格式不符)
   //    在 en 下是否零中文、切语言是否即时生效,此前两道门禁都够不到 —— 收编进来。 ══
   const CJK = /[一-鿿]/
-  const enRootOf = (h) => h.children.find((c) => c.className === 'fc-root')
+  const enRootOf = (h) => h.children.find((c) => c.className === 'forsion-flashcards')
   const setEnLocale = async (l) => { localeNow = l; for (const cb of [...localeSubs]) cb(l); await sleep(20) }
   const lsBak = new Map(_ls)
 
@@ -1072,7 +1110,7 @@ A.equal(rejections.length, 0, `存在未处理拒绝:${rejections.map((e) => (e 
 //    进新实例,既有实例只按清单改期望值(这是「不许回归」在测试文件里的写法)。
 // ══════════════════════════════════════════════════════════════════════════════
 const CJK6 = /[一-鿿]/
-const rootOf6 = (h) => h.children.find((c) => c.className === 'fc-root')
+const rootOf6 = (h) => h.children.find((c) => c.className === 'forsion-flashcards')
 {
   const lsBak6 = new Map(_ls)
   const IDX6 = '记忆闪卡/.deck-index.json'

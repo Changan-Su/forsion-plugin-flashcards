@@ -1,5 +1,17 @@
 # 更新日志
 
+## 1.3.1 — 2026-12-07
+
+**样式收进自己的根里,不再和别的插件互相串样式。**插件视图和宿主、别的插件挂在同一个文档里。1.3.0 的根叫 `.fc-root`、
+规则全是全局的 `.fc-btn` / `.fc-kbd` 之类,而随包的日历插件(0.1.14)根也叫 `.fc-root`、按钮也叫 `.fc-btn`:
+
+- 装着日历(人人都有)时,翻面后的四个评分按钮被日历的 `.fc-root .fc-btn` 压成 28px 高、没了描边和底色,实心的「记得 3」两行字溢出按钮。
+  现在根改名为 `.forsion-flashcards`,日历的规则够不着了 —— 不用等日历更新,换上 1.3.1 就恢复(实测高 57.6px、1px 描边,与没装日历时逐项相同)。
+- 反方向:闪卡的 `.fc-btn`、`.fc-kbd`、`.fc-root{display:flex…}`、`.fc-root *{box-sizing}` 开着复习台时也会套到同时显示的日历上(按选择器推断,没在真机上量过)。现在每条规则都挂在
+  `:where(.forsion-flashcards)` 下(不加特异性,规则之间的先后关系照旧),body 下的输入浮层改叫 `.forsion-flashcards-layer`。
+- 内部类名不变(`.fc-hdr` / `.fc-card` / `.fc-face` / `.fc-rate` / `.fc-cele` …),拓展照旧按它们挂。只有按 `.fc-root` 找根的拓展或脚本要改成 `.forsion-flashcards`。
+- check.mjs 新钉一条:STYLE 里每条选择器都收在根里(变异验证过:加一条全局 `.fc-btn` 即红),源码里不再出现旧根名。
+
 ## 1.3.0 — 2026-08-28
 
 **卡组清单进了统一左栏**(宿主 2026-08-25+ 的 `registerListSource` 接缝)。在 Tangu / Amadeus 这类
