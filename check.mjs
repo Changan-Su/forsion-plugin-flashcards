@@ -92,7 +92,11 @@ A.equal(asi.length, 0, `以 ( [ 开头的行会被 ASI 粘到上一句:第 ${asi
   const loose = sels.filter((x) => !scoped(x))
   A.deepEqual(loose, [], `STYLE 每条规则都收在 .forsion-flashcards 里:${loose.join(' | ')}`)
   A.deepEqual(selectorsOf(css + '\n.fc-btn{height:28px}').filter((x) => !scoped(x)), ['.fc-btn'], '变异:往 STYLE 里加一条全局规则会被抓出来')
-  A.ok(!/@keyframes/.test(css), 'STYLE 里没有全局动画名(要加就带 forsion-flashcards- 前缀并在这里放行)')
+  A.ok(!/@keyframes/.test(css) && !/animation(?:-name)?\s*:/.test(css), 'STYLE 里没有动画(动画名全文档共用;要加就带 forsion-flashcards- 前缀并在这里放行)')
+  // 嵌套规则的外层声明落在外层选择器上,selectorsOf 只看得见最里层 —— STYLE 里不许嵌套(也没有 @media 之类的条件块)
+  const nested = (text) => { let depth = 0, max = 0; for (const ch of text.replace(/\/\*[\s\S]*?\*\//g, '')) { if (ch === '{') max = Math.max(max, ++depth); else if (ch === '}') depth-- } return max > 1 }
+  A.ok(nested('body{.forsion-flashcards .fc-btn{height:28px}background:red}') && !nested('.a{b:c}.d{e:f}'), '嵌套判定本身')
+  A.ok(!nested(css), 'STYLE 里没有嵌套规则 / 条件块')
   const code = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')
   A.ok(!/fc-root|fc-layer/.test(code), '源码里不再出现旧根名 fc-root / fc-layer(注释除外)')
   A.equal((code.match(/root\.className = ROOT_CLASS/g) || []).length, 2, '两个视图(复习台 / 卡组编辑)的根都用 ROOT_CLASS')
