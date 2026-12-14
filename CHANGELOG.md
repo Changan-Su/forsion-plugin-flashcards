@@ -1,5 +1,10 @@
 # 更新日志
 
+## 1.3.2 — 未发布
+
+- 修复重启时复习台先于智库恢复、导致已有卡组从列表消失的问题。切换智库时，旧库的索引更新不会写入新库。若旧版已经清空列表，逐个打开原卡组即可恢复条目和复习安排。
+- Fixed a startup race that could clear the deck list when the review board reopened before the vault was ready. Index updates are bound to the vault they came from. If a previous version already cleared the list, open each original deck to restore its entry and saved schedule.
+
 ## 1.3.1 — 2026-12-07
 
 **样式收进自己的根里,不再和别的插件互相串样式。**插件视图和宿主、别的插件挂在同一个文档里。1.3.0 的根叫 `.fc-root`、

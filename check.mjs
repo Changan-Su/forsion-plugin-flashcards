@@ -107,7 +107,7 @@ A.equal(asi.length, 0, `以 ( [ 开头的行会被 ASI 粘到上一句:第 ${asi
 const man = JSON.parse(readFileSync(new URL('./manifest.json', import.meta.url), 'utf8'))
 A.equal(man.id, 'flashcards', 'manifest id 钉死 flashcards')
 A.equal(man.name, '记忆闪卡')
-A.equal(man.version, '1.3.1')
+A.equal(man.version, '1.3.2')
 A.equal(man.apiVersion, 1)
 A.equal(man.main, 'main.js')
 // 双语 manifest:中文是 canonical(任何宿主都显示得出),英文另开字段;旧宿主忽略新字段
@@ -698,6 +698,9 @@ V.delete('记忆闪卡/坏.deck.md')
   const f0 = root2.focusCalls
   V.set('记忆闪卡/C.deck.md', mkDeck('新组C', [{ id: 'c1', q: 'cq', a: 'ca' }], {}))
   await T.refreshDeckRow('记忆闪卡/C.deck.md')
+  const beforeScan = ctx.app.readFile
+  let scans = 0
+  ctx.app.readFile = p => { if (p === '记忆闪卡/C.deck.md') scans++; return beforeScan(p) }
   const idxWrites0 = writes.filter((p) => p === idxPath).length
   T.bus.emit({ type: 'decks' })
   T.bus.emit({ type: 'decks' })
@@ -705,7 +708,9 @@ V.delete('记忆闪卡/坏.deck.md')
   await sleep(1100)
   A.ok(host2.textContent.includes('新组C'), "'decks' 后列表确实刷新了(合并窗不许吞掉刷新)")
   A.equal(root2.focusCalls, f0, '后台刷新绝不抢焦点(评审携带项:分屏每 600ms 夺走输入焦点)')
-  A.equal(writes.filter((p) => p === idxPath).length - idxWrites0, 1, '三连 decks 事件合并成一次重扫(写放大治理)')
+  ctx.app.readFile = beforeScan
+  A.equal(scans, 1, '三连 decks 事件合并成一次重扫')
+  A.equal(writes.filter((p) => p === idxPath).length - idxWrites0, 0, '重扫结果没变不写盘')
   A.equal(document.activeElement, outside, '用户焦点留在原处')
 
   // 场景 3:编辑器「复习本组」→ 已挂载复习台消费后必须清 pendingReview(关掉再开不许被旧范围污染)
@@ -1157,6 +1162,7 @@ const rootOf6 = (h) => h.children.find((c) => c.className === 'forsion-flashcard
         openFile() { }, getActivePageText: () => '', workFolder: () => '记忆闪卡', prompt: async () => null,
       },
     }
+    if (opt.setupApp) opt.setupApp(c.app, st)
     if (!opt.noData) {
       c.loadData = async () => { st.loadCalls += 1; if (opt.loadThrows) throw new Error('boom'); return opt.data || null }
       c.saveData = async (v) => { st.saveCalls += 1; if (opt.saveThrows) throw new Error('boom'); st.saved.push(v) }
@@ -1170,6 +1176,132 @@ const rootOf6 = (h) => h.children.find((c) => c.className === 'forsion-flashcard
   const lastPatch = (h) => h.st.updates[h.st.updates.length - 1]
   const nudges = (h) => h.st.notices.filter((n) => n[0].includes('张卡到期') || n[0].includes('due today')).length
   const pin6 = (limit) => { _ls.set('plugin.flashcards.dailyLimit', String(limit)); _ls.delete('plugin.flashcards.daily'); _ls.delete('plugin.flashcards.streak'); _ls.delete('plugin.flashcards.nudge') }
+
+  // 恢复上次打开的复习台时，主进程已经能写盘，渲染层还没有活动库。
+  {
+    let root = null, changed, app
+    const writes = []
+    const h = boot6({ seed: v => seed6(v, noneDue), setupApp(a, st) {
+      app = a
+      const read = a.readFile, write = a.writeFile
+      a.vaultRoot = () => root
+      a.onVaultEvent = cb => { changed = cb; return () => { changed = null } }
+      a.readFile = p => root ? read(p) : Promise.resolve(null)
+      a.listFiles = async () => root ? [noneDue[0].path] : []
+      a.writeFile = async (p, text) => { writes.push('unscoped'); await write(p, text) }
+      a.writeFileScoped = async (p, text, expected, options) => {
+        A.equal(root, expected)
+        writes.push(expected)
+        if (options?.create && st.vault.has(p)) return false
+        await write(p, text)
+        return true
+      }
+    } })
+    const original = h.st.vault.get(IDX6)
+    const host = mkEl('div')
+    const off = h.st.views.find(v => v.id === 'review').mount(host)
+    await sleep(0)
+    A.deepEqual(writes, [], '智库未就绪时复习台不能写空索引')
+    A.equal(h.st.vault.get(IDX6), original)
+    root = 'A'
+    changed([{ kind: 'vault' }])
+    await sleep(0)
+    A.equal(h.T6.statusPeek().decks, 1)
+    A.ok(rootOf6(host).textContent.includes('S2'), '恢复时自动显示原卡组')
+    A.deepEqual(JSON.parse(h.st.vault.get(IDX6)), JSON.parse(original))
+    A.deepEqual(writes, [], '未改变的索引无需重写')
+    const read = app.readFile
+    app.readFile = async p => p === IDX6 ? null : read(p)
+    writes.length = 0
+    await h.T6.buildQueue(null)
+    A.deepEqual(writes, [], '索引暂时读不到，不用空队列覆盖')
+    await h.T6.refreshDeckRow('other.deck.md', { name: 'other', cards: [], fsrs: {} })
+    A.deepEqual(JSON.parse(h.st.vault.get(IDX6)), JSON.parse(original), '误判新建也不能覆盖已有索引')
+    writes.length = 0
+    app.readFile = async p => { if (p === noneDue[0].path) root = 'B'; return read(p) }
+    await h.T6.buildQueue(null)
+    A.deepEqual(writes, [], '扫卡组期间切换智库，不写入目标库')
+    app.readFile = read
+    h.st.vault.clear()
+    changed([{ kind: 'vault' }])
+    await sleep(0)
+    A.ok(!rootOf6(host).textContent.includes('S2'), '新库不继承旧卡组')
+    A.deepEqual(writes, [], '空库打开复习台不会产生空索引')
+    await h.T6.refreshDeckRow('new.deck.md', { name: 'new', cards: [], fsrs: {} })
+    A.deepEqual(writes, ['B'])
+    A.equal(JSON.parse(h.st.vault.get(IDX6)).decks[0].name, 'new')
+    await Promise.all(['one', 'two'].map(name => h.T6.refreshDeckRow(name + '.deck.md', { name, cards: [], fsrs: {} })))
+    A.deepEqual(JSON.parse(h.st.vault.get(IDX6)).decks.map(d => d.name), ['two', 'one', 'new'])
+    off()
+    h.dispose()
+    A.equal(changed, null)
+  }
+
+  // 旧宿主读失败、复习台恢复时短暂不可读、扫描过程中新增卡组。
+  {
+    let hidden = true, app
+    const h = boot6({ seed: v => seed6(v, noneDue), setupApp(a, st) {
+      app = a
+      const read = a.readFile
+      a.stat = async p => st.vault.has(p) ? { kind: 'file' } : null
+      a.readFile = p => hidden && p === IDX6 ? Promise.resolve(null) : read(p)
+    } })
+    const original = h.st.vault.get(IDX6)
+    await h.T6.refreshDeckRow('X.deck.md', { name: 'X', fsrs: {}, cards: [] })
+    A.equal(h.st.vault.get(IDX6), original, '旧宿主不能将读不到的已有索引覆盖为单行')
+    const host = mkEl('div')
+    const off = h.st.views[0].mount(host)
+    await sleep(0)
+    hidden = false
+    await h.T6.refreshStatus()
+    await sleep(0)
+    A.ok(rootOf6(host).textContent.includes('S2'), '读恢复后，未关闭的复习台也恢复')
+    const read = app.readFile
+    app.readFile = async path => {
+      if (path === noneDue[0].path) await h.T6.refreshDeckRow('X.deck.md', { name: 'X', fsrs: {}, cards: [] })
+      return read(path)
+    }
+    const stale = JSON.parse(original)
+    stale.decks[0].cards = 0
+    h.st.vault.set(IDX6, JSON.stringify(stale))
+    await h.T6.buildQueue(null)
+    A.ok(JSON.parse(h.st.vault.get(IDX6)).decks.some(d => d.name === 'X'), '迟到的扫描不能覆盖新增行')
+    off()
+    h.dispose()
+  }
+  // 旧库评分已写入，回执在新库首卡显示后才到达。
+  {
+    let root = 'A', changed, finish
+    const h = boot6({ seed: v => seed6(v, twoDue), setupApp(a) {
+      a.vaultRoot = () => root
+      a.onVaultEvent = cb => { changed = cb; return () => {} }
+      const write = a.writeFile
+      a.writeFile = async (p, text) => {
+        await write(p, text)
+        if (p === twoDue[0].path) await new Promise(resolve => { finish = resolve })
+      }
+    } })
+    const host = mkEl('div')
+    const off = h.st.views[0].mount(host)
+    await sleep(0)
+    fire(buttonByText(rootOf6(host), '显示答案'), 'click')
+    fire(buttonByText(rootOf6(host), '记得 3'), 'click')
+    await sleep(0)
+    A.equal(typeof finish, 'function')
+    root = 'B'
+    h.st.vault.clear()
+    seed6(h.st.vault, [{ ...twoDue[0], name: 'B', path: 'B.deck.md' }])
+    changed([{ kind: 'vault' }])
+    await sleep(0)
+    const screen = rootOf6(host).textContent
+    A.ok(screen.includes('q1'))
+    finish()
+    await sleep(0)
+    A.equal(rootOf6(host).textContent, screen, '旧评分不能推进新库首卡')
+    A.deepEqual(JSON.parse(h.st.vault.get(IDX6)).decks.map(d => d.name), ['B'])
+    off()
+    h.dispose()
+  }
 
   // ── 三态文案:一张都不藏。中性态是唯一不说谎的显示(readIndex 把读失败折叠成 {decks:[]}) ──
   pin6(50)
