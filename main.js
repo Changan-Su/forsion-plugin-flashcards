@@ -714,30 +714,56 @@ ${note}`
 // ── 卡组落盘:工作文件夹 + 索引自愈 ───────────────────────────────────────────
 const folderRoot = () => (ctx.app.workFolder ? ctx.app.workFolder() : '记忆闪卡')
 const indexPath = () => `${folderRoot()}/.deck-index.json`
-/** 三态:`ok:true` = 读到了(空索引也算);`ok:false` = 读失败 / 坏 JSON。
- *  ⚠️ 折叠成「还没有索引」再无条件 writeIndex,等于把「读不出来」持久化成「这些卡组不存在」——
- *     其余卡组从复习队列与状态栏里消失,而 1.2.0 新增的 5 分钟轮询会**无人值守**地触发这条路。 */
+// 旧宿主没有 vaultRoot；支持它的宿主在恢复窗口时可能先挂载视图、后恢复库。
+const currentRoot = () => typeof ctx.app.vaultRoot === 'function' ? ctx.app.vaultRoot() : undefined
+const sameIndex = idx => idx.ok && idx.root === currentRoot() && idx.path === indexPath()
 async function readIndex() {
-  let t = null
-  try { t = await ctx.app.readFile(indexPath()) } catch { return { decks: [], ok: false } }
-  // ⚠️ 已知残余:`.deck-index.json` 是**点文件**,`collectFiles` 明确跳过点开头
-  //    (vaultManager.ts:81)→ 只读枚举面看不到它,「还没建过索引」与「这一刻读不出来」
-  //    在当前宿主 API 下**分不开**。试过拿「本会话见过几行」当判据,但切库时索引本来就该是空的,
-  //    那条启发式会把切库判成读失败、从此不再写索引 —— 比原病更坏,已回退。
-  //    真正的下游损失由 buildQueue 那条闸兜住(卡组行只在**枚举面确认文件不在了**时才剔),
-  //    索引本身被削一次的代价是「其余卡组要等下次打开才回到队列」,不丢文件、不丢进度。
-  if (t == null) return { decks: [], ok: true }
+  const root = currentRoot()
+  const unreadable = { decks: [], ok: false }
+  if (root === null) return unreadable
+  const idx = { root, path: indexPath(), decks: [], ok: true }
   try {
+    const t = await ctx.app.readFile(idx.path)
+    if (!sameIndex(idx)) return unreadable
+    // 点文件不出现在 listFiles 中。null 可能是首次使用，也可能是暂时读失败。
+    if (t == null) {
+      if (ctx.app.stat && await ctx.app.stat(idx.path)) return unreadable
+      return sameIndex(idx) ? { ...idx, missing: true } : unreadable
+    }
     const j = JSON.parse(t)
-    return j && Array.isArray(j.decks) ? { decks: j.decks, ok: true } : { decks: [], ok: false }
-  } catch { return { decks: [], ok: false } } // 写了半截的坏 JSON:绝不当成「没有卡组」
+    return j && Array.isArray(j.decks) ? { ...idx, decks: j.decks, source: t } : unreadable
+  } catch { return unreadable }
 }
-const writeIndex = (idx) => (idx && idx.ok === false
-  ? Promise.resolve() // 读失败态 / 这一轮有读不到的行 —— 一律不落盘
-  : ctx.app.writeFile(indexPath(), JSON.stringify({ decks: (idx && idx.decks) || [] }, null, 2)))
+// 同一插件实例串行复核写入，避免扫描期间打开的新卡组被旧快照挤掉。
+let indexWrites = Promise.resolve()
+function withIndexLock(task) {
+  const pending = indexWrites.then(task)
+  indexWrites = pending.catch(() => {})
+  return pending
+}
+async function writeIndex(idx, decks) {
+  if (!sameIndex(idx)) return
+  const current = await ctx.app.readFile(idx.path)
+  if (!sameIndex(idx) || (idx.missing ? current != null : current !== idx.source)) return
+  const text = JSON.stringify({ decks }, null, 2)
+  if (idx.root && ctx.app.writeFileScoped) {
+    // 主进程在写锁内复核库根。未读到旧索引时只允许新建。
+    await ctx.app.writeFileScoped(idx.path, text, idx.root, { create: !!idx.missing })
+  } else {
+    if (idx.missing && ctx.app.stat && await ctx.app.stat(idx.path)) return
+    if (sameIndex(idx)) await ctx.app.writeFile(idx.path, text)
+  }
+}
 /** 索引自愈:刷新一行(parsed 可省,省了就现读);文件读不到 = 孤儿行,剔除。 */
-async function refreshDeckRow(path, parsed) {
+function refreshDeckRow(path, parsed) {
+  const origin = currentRoot()
+  const target = indexPath()
+  return withIndexLock(() => origin !== null && origin === currentRoot() && target === indexPath()
+    ? updateDeckRow(path, parsed) : [])
+}
+async function updateDeckRow(path, parsed) {
   const idx = await readIndex()
+  if (!sameIndex(idx)) return []
   let deck = parsed || null
   if (!deck) {
     const t = await ctx.app.readFile(path)
@@ -751,8 +777,8 @@ async function refreshDeckRow(path, parsed) {
     const cnt = deckCounts(deck, now)
     rows.unshift({ path, name: deck.name || basename(path), cards: deck.cards.length, due: cnt.due, fresh: cnt.fresh, nextDue: cnt.nextDue, touched: now })
   }
-  // 索引读失败时只更新内存与状态栏,**不落盘** —— 落盘就把「读不出来」变成「其余卡组不存在」。
-  if (idx.ok) await writeIndex({ decks: rows })
+  if (deck || idx.decks.length) await writeIndex(idx, rows)
+  if (!sameIndex(idx)) return []
   paintStatus(rows)
   return rows
 }
@@ -834,11 +860,15 @@ async function buildQueue(scope) {
     rows.push({ path: row.path, name, cards: deck.cards.length, due: cnt.due, fresh: cnt.fresh, nextDue: cnt.nextDue, touched: row.touched || now })
   }
   // 索引读失败、或这一轮有读不到的卡组 → 只更新内存与状态栏,**不落盘**(落了就把「读不出来」写死)
-  await writeIndex({ decks: rows, ok: idx.ok && skipped === 0 })
+  // 空队列没有可刷新的旧行。尤其不能把一次 null 读取变成清空文件的写入。
+  if (idx.decks.length && !skipped && JSON.stringify(idx.decks) !== JSON.stringify(rows)) {
+    await withIndexLock(() => writeIndex(idx, rows))
+  }
+  if (!sameIndex(idx)) return { items: [], decks: 0, freshSkipped: 0, rows: [], retry: true }
   paintStatus(rows)
   due.sort((x, y) => x.dueTs - y.dueTs)
   const allow = Math.max(0, dailyLimit() - readDaily().introduced)
-  return { items: due.concat(fresh.slice(0, allow)), decks: rows.length, freshSkipped: Math.max(0, fresh.length - allow), rows }
+  return { items: due.concat(fresh.slice(0, allow)), retry: !!idx.missing, decks: rows.length, freshSkipped: Math.max(0, fresh.length - allow), rows }
 }
 
 // ── 状态栏「今日待复习」(1.2.0):计数纯函数 + 常驻项运行时 ────────────────────
@@ -935,7 +965,8 @@ async function refreshStatus() {
     const idx = await readIndex()
     if (statusDisposed) return
     if (isIndexStale(idx.decks, Date.now())) await buildQueue(null) // 内部会 paintStatus
-    else paintStatus(idx.decks)
+    else if (sameIndex(idx)) paintStatus(idx.decks)
+    if (sameIndex(idx) && idx.decks.length) bus.emit({ type: 'index-ready' })
   } catch { /* 读不到就保持上次显示,不谎报 */ }
   if (statusDisposed) return
   await maybeNudge(statusLast.n)
@@ -1239,12 +1270,24 @@ function mountReview(el) {
   let unlogged = 0
   let alive = true
 
+  let revision = 0
+  let reviewRoot, waitingForIndex = false, retryTimer = null
   async function rebuild(opts) {
+    const request = ++revision
+    reviewRoot = currentRoot()
+    waitingForIndex = false
+    clearTimeout(retryTimer)
     phase = 'loading'
     render(opts)
     let q = { items: [], decks: 0, freshSkipped: 0, rows: [] }
     try { q = await buildQueue(scope) } catch { /* 空态兜底 */ }
-    if (!alive) return
+    if (!alive || request !== revision) return
+    waitingForIndex = !!q.retry
+    if (waitingForIndex && !opts?.retried) {
+      retryTimer = setTimeout(() => {
+        if (alive && request === revision) rebuild({ retried: true })
+      }, 350)
+    }
     items = q.items; meta = q; rows = q.rows || []
     pos = 0; flipped = false
     phase = !q.decks && !scope ? 'guide' : items.length ? 'session' : sessionReviewed > 0 ? 'done' : 'idle'
@@ -1272,7 +1315,10 @@ function mountReview(el) {
     rateBusy = true
     try {
       const it = items[pos]
-      if (!it) return
+      const request = revision
+      const origin = reviewRoot
+      const current = () => alive && revision === request && currentRoot() === origin
+      if (!it || !current()) return
       // 活动页写保护:降级宿主(没有 registerFileType)下 .deck.md 就是一篇普通笔记,可能正开在
       // 笔记编辑器里 —— writeFile 是整文件覆写,会把用户这 800ms 内敲的字连同 fsrs 行一起抹掉。
       // 拒写 + 提示 + 跳过这张卡(不写盘、不计数、不发成就,仍留在到期队列里下次再来)。
@@ -1291,14 +1337,19 @@ function mountReview(el) {
       let saved = false
       try {
         const text = await ctx.app.readFile(it.path)
+        if (!current()) return
         if (text == null) throw new Error(t('deckGone'))
         const deck = parseDeck(text)
         if (deck.fsrsBroken) throw new Error(t('deckBrokenSkip'))
         deck.fsrs[it.id] = st
-        await ctx.app.writeFile(it.path, serializeDeck(deck))
+        if (origin && ctx.app.writeFileScoped) {
+          if (!await ctx.app.writeFileScoped(it.path, serializeDeck(deck), origin)) throw new Error(t('deckGone'))
+        } else await ctx.app.writeFile(it.path, serializeDeck(deck))
+        if (!current()) return
         saved = true
         refreshDeckRow(it.path, deck).catch(() => { /* 索引下次自愈 */ })
       } catch (e) {
+        if (!current()) return
         say(t('progressSaveFailed', { err: (e && e.message) || e }), { level: 'error' })
       }
       // ⚠️ 进度没落盘就一个持久标记都不许落(P0 模板 3)。以前失败照样 daily.reviewed++ /
@@ -1614,6 +1665,15 @@ function mountReview(el) {
   let deckTimer = null // 'decks' 合并窗:分屏下编辑器每 600ms 自动保存,不许每次都全量重扫+抢焦点
   const offBus = bus.on((e) => {
     if (!alive) return
+    if (e.type === 'index-ready' && waitingForIndex) { rebuild(); return }
+    if (e.type === 'vault') {
+      if (reviewRoot === currentRoot() && !waitingForIndex) return
+      flushActivity()
+      scope = null
+      sessionReviewed = 0
+      rebuild()
+      return
+    }
     if (e.type === 'gen') { renderGen(); return }
     if (e.type === 'review-open') {
       pendingReview = null // 已挂载路径同样消费掉,否则关掉再开会被旧范围污染
@@ -1635,7 +1695,7 @@ function mountReview(el) {
   const offLocale = ctx.subscribeLocale ? ctx.subscribeLocale(() => { if (alive) render() }) : null
 
   rebuild({ focus: true })
-  return () => { alive = false; if (deckTimer) clearTimeout(deckTimer); flushActivity(); offBus(); offTheme(); if (offLocale) offLocale() }
+  return () => { alive = false; clearTimeout(retryTimer); if (deckTimer) clearTimeout(deckTimer); flushActivity(); offBus(); offTheme(); if (offLocale) offLocale() }
 }
 
 // ══ 卡组编辑视图(registerFileType 的 mount) ═══════════════════════════════════
@@ -1874,7 +1934,10 @@ function registerDeckList() {
   //    另:插件在宿主**启动期**装载,那时活动库还没恢复,readFile 静默给 null → 只在 setup 里读一次
   //    的话列表会永久空着(青鸟 2026-08-28 实报的同一个坑)。宿主挂载列表面/切库都会重订阅。
   const listReload = () => readIndex().then((r) => { if (r.ok) deckCache = r.decks || []; fireList() }, () => { /* 保留上一份 */ })
-  bus.on((e) => { if (e.type === 'decks') void listReload() })
+  bus.on((e) => {
+    if (e.type === 'vault') deckCache = []
+    if (e.type === 'decks' || e.type === 'vault') void listReload()
+  })
   ctx.registerListSource({
     id: 'deck-list',
     title: t('appName'),
@@ -1962,6 +2025,14 @@ if (!CAN_VIEW) {
   }
 }
 
+// 恢复已打开的复习台无需用户再打开卡组；切库后也重新读取当前库的索引。
+const offVault = ctx.app.onVaultEvent && ctx.app.onVaultEvent(events => {
+  if (statusDisposed || !events.some(e => e.kind === 'vault')) return
+  pendingReview = null
+  bus.emit({ type: 'vault' })
+  refreshStatus().catch(() => {})
+})
+
 // ── 测试钩子(check.mjs 专用;宿主里 __FLASHCARDS_TEST__ 不存在,零开销) ───────
 if (globalThis.__FLASHCARDS_TEST__) {
   Object.assign(globalThis.__FLASHCARDS_TEST__, {
@@ -1984,6 +2055,7 @@ return () => {
   // statusDisposed 不可省:重臂发生在 refreshStatus 的尾部,只清 timer 会被**正在飞的那一次**
   // refresh 重新排上 → 泄漏一个 5 分钟定时器(node check.mjs 会当场挂死)。
   statusDisposed = true
+  if (offVault) offVault()
   if (statusPollTimer) { clearTimeout(statusPollTimer); statusPollTimer = null }
   if (statusHandle && typeof statusHandle.dispose === 'function') { try { statusHandle.dispose() } catch { /* ignore */ } }
   statusHandle = null // 之后所有 paintStatus / refreshStatus 自动成 no-op
